@@ -2,7 +2,7 @@
 name = "llm-usage"
 version = "0.1.0"
 edition = "2024"
-description = "Standalone subscription quota dashboard for Codex, OpenCode Go, and Claude Code"
+description = "Standalone subscription quota dashboard for Codex and Claude Code"
 license = "MIT"
 
 [dependencies]

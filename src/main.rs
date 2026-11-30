@@ -45,7 +45,6 @@ const CLAUDE_CODE_CACHE_SCHEMA_VERSION: u8 = 1;
 const CLAUDE_CODE_CACHE_MAX_AGE: u64 = 60 * 60;
 const CLAUDE_CODE_REFRESH_INTERVAL: u64 = 5 * 60;
 const CLAUDE_CODE_RATE_LIMIT_COOLDOWN: u64 = 15 * 60;
-const OPENCODE_GO_USAGE_URL: &str = "https://opencode.ai/zen/go/v1/usage";
 /// Antigravity quota summary hosts, tried in order like `CLIProxyAPI`'s management UI:
 /// the daily hosts can return a partial summary without the Gemini pool.
 const GEMINI_QUOTA_URLS: [&str; 3] = [
@@ -55,7 +54,7 @@ const GEMINI_QUOTA_URLS: [&str; 3] = [
 ];
 
 #[derive(Parser)]
-#[command(about = "Show subscription quotas for Codex, OpenCode Go, Claude Code, and Gemini")]
+#[command(about = "Show subscription quotas for Codex, Claude Code, and Gemini")]
 struct Cli {
     #[command(subcommand)]
     command: Option<Command>,
@@ -143,7 +142,6 @@ struct JsonArgs {
 #[value(rename_all = "kebab-case")]
 enum Provider {
     Codex,
-    OpencodeGo,
     ClaudeCode,
     Gemini,
 }
@@ -152,7 +150,6 @@ impl Provider {
     fn name(self) -> &'static str {
         match self {
             Self::Codex => "codex",
-            Self::OpencodeGo => "opencode-go",
             Self::ClaudeCode => "claude-code",
             Self::Gemini => "gemini",
         }
@@ -161,7 +158,6 @@ impl Provider {
     fn label(self) -> &'static str {
         match self {
             Self::Codex => "Codex",
-            Self::OpencodeGo => "OpenCode Go",
             Self::ClaudeCode => "Claude Code",
             Self::Gemini => "Gemini",
         }
@@ -568,7 +564,7 @@ fn exit_code(snapshot: &Snapshot) -> i32 {
 
 fn fetch_snapshot(requested: &[Provider], source: &mut UsageSource) -> Snapshot {
     let providers = if requested.is_empty() {
-        vec![Provider::Codex, Provider::OpencodeGo, Provider::ClaudeCode]
+        vec![Provider::Codex, Provider::ClaudeCode]
     } else {
         requested.to_vec()
     };
@@ -600,7 +596,6 @@ fn fetch_snapshot(requested: &[Provider], source: &mut UsageSource) -> Snapshot 
             .into_iter()
             .map(|provider| match provider {
                 Provider::Codex => fetch_codex(&client, fetched_at),
-                Provider::OpencodeGo => fetch_opencode_go(&client, fetched_at),
                 Provider::ClaudeCode => fetch_claude_code(&client, fetched_at),
                 // Gemini CLI quota needs a Code Assist project and OAuth token;
                 // only the proxy's server-held credential is supported.
@@ -1286,105 +1281,6 @@ fn claude_code_oauth_credentials(data: &Value) -> Option<(String, Option<String>
     Some((access.to_owned(), plan))
 }
 
-fn fetch_opencode_go(client: &Client, fetched_at: u64) -> ProviderUsage {
-    let Some(api_key) = nonempty_env("OPENCODE_GO_API_KEY") else {
-        return unavailable(Provider::OpencodeGo, "set OPENCODE_GO_API_KEY", fetched_at);
-    };
-    let response = match client
-        .get(OPENCODE_GO_USAGE_URL)
-        .bearer_auth(api_key)
-        .send()
-    {
-        Ok(response) if response.status().is_success() => response,
-        Ok(response) if response.status().as_u16() == 401 => {
-            return unavailable(
-                Provider::OpencodeGo,
-                "OpenCode Go API authentication failed",
-                fetched_at,
-            );
-        }
-        Ok(response) if response.status().as_u16() == 403 => {
-            return unavailable(
-                Provider::OpencodeGo,
-                "OpenCode Go subscription required",
-                fetched_at,
-            );
-        }
-        Ok(_) | Err(_) => {
-            return unavailable(
-                Provider::OpencodeGo,
-                "OpenCode Go API request failed",
-                fetched_at,
-            );
-        }
-    };
-    let Ok(data) = response.json::<Value>() else {
-        return unavailable(
-            Provider::OpencodeGo,
-            "OpenCode Go API response was invalid",
-            fetched_at,
-        );
-    };
-    let windows = opencode_api_windows(&data);
-    if windows.is_empty() {
-        return unavailable(
-            Provider::OpencodeGo,
-            "OpenCode Go usage was not found",
-            fetched_at,
-        );
-    }
-    ProviderUsage {
-        provider: Provider::OpencodeGo.name(),
-        status: provider_status(&windows),
-        available: true,
-        plan: Some("Go".to_owned()),
-        source: Some("api"),
-        windows,
-        error: None,
-        fetched_at,
-    }
-}
-
-fn nonempty_env(name: &str) -> Option<String> {
-    env::var(name).ok().filter(|value| !value.trim().is_empty())
-}
-
-fn opencode_api_windows(data: &Value) -> Vec<UsageWindow> {
-    let usage = data.get("usage");
-    [
-        (usage.and_then(|u| u.get("rolling")), "5h", 18_000),
-        (usage.and_then(|u| u.get("weekly")), "7d", 604_800),
-        (usage.and_then(|u| u.get("monthly")), "30d", 2_592_000),
-    ]
-    .into_iter()
-    .filter_map(|(value, label, seconds)| opencode_api_window(value, label, seconds))
-    .collect()
-}
-
-fn opencode_api_window(
-    value: Option<&Value>,
-    label: &'static str,
-    seconds: u64,
-) -> Option<UsageWindow> {
-    let value = value?;
-    let percent = value.get("percent").and_then(Value::as_f64)?;
-    let reset_iso = value.get("resetsAt").and_then(Value::as_str)?;
-    let reset_at = u64::try_from(DateTime::parse_from_rfc3339(reset_iso).ok()?.timestamp()).ok()?;
-    let limit_reached = value
-        .get("status")
-        .and_then(Value::as_str)
-        .map(|s| s == "rate-limited");
-    let used_percent = percent.clamp(0.0, 100.0);
-    Some(UsageWindow {
-        label,
-        status: window_status(used_percent, limit_reached),
-        used_percent: Some(used_percent),
-        reset_at: Some(reset_at),
-        window_seconds: Some(seconds),
-        limit_reached,
-    })
-}
-
 /// Gemini windows from an Antigravity `retrieveUserQuotaSummary` response.
 ///
 /// Only buckets whose id starts with `gemini-` count; Antigravity's Claude/GPT
@@ -1487,7 +1383,6 @@ fn provider_status(windows: &[UsageWindow]) -> UsageStatus {
 fn provider_label(provider: &'static str) -> &'static str {
     match provider {
         "codex" => Provider::Codex.label(),
-        "opencode-go" => Provider::OpencodeGo.label(),
         "claude-code" => Provider::ClaudeCode.label(),
         "gemini" => Provider::Gemini.label(),
         other => other,
@@ -1497,7 +1392,6 @@ fn provider_label(provider: &'static str) -> &'static str {
 fn provider_summary_label(provider: &'static str) -> &'static str {
     match provider {
         "codex" => "Codex",
-        "opencode-go" => "Go",
         "claude-code" => "Claude",
         "gemini" => "Gemini",
         other => other,
@@ -2360,36 +2254,13 @@ mod tests {
     }
 
     #[test]
-    fn parses_opencode_api_windows() {
-        let data = serde_json::json!({
-            "usage": {
-                "rolling": { "status": "ok", "percent": 50.0, "resetsAt": "2026-01-01T03:00:00Z" },
-                "weekly": { "status": "rate-limited", "percent": 75.0, "resetsAt": "2026-01-07T00:00:00Z" }
-            }
-        });
-        let windows = opencode_api_windows(&data);
-        assert_eq!(windows.len(), 2);
-        assert_eq!(windows[0].label, "5h");
-        assert_eq!(windows[0].status, UsageStatus::Ok);
-        assert_eq!(windows[0].used_percent, Some(50.0));
-        assert!(windows[0].reset_at.unwrap() > 1_000);
-        assert_eq!(windows[0].window_seconds, Some(18_000));
-        assert_eq!(windows[0].limit_reached, Some(false));
-        assert_eq!(windows[1].label, "7d");
-        assert_eq!(windows[1].status, UsageStatus::RateLimited);
-        assert_eq!(windows[1].used_percent, Some(75.0));
-        assert_eq!(windows[1].limit_reached, Some(true));
-        assert_eq!(windows[1].window_seconds, Some(604_800));
-    }
-
-    #[test]
     fn json_contract_includes_version_statuses_and_numeric_fields() {
         let snapshot = Snapshot {
             schema_version: JSON_SCHEMA_VERSION,
             fetched_at: 1_000,
             providers: vec![
                 ProviderUsage {
-                    provider: "opencode-go",
+                    provider: "claude-code",
                     status: UsageStatus::RateLimited,
                     available: true,
                     plan: None,
@@ -2507,7 +2378,7 @@ mod tests {
     #[test]
     fn limiting_window_prefers_shortest_window() {
         let json = derived_json(vec![sample_provider(
-            "opencode-go",
+            "claude-code",
             UsageStatus::Ok,
             vec![
                 sample_window("5h", UsageStatus::Ok, 23.0, 2_000),
@@ -2526,7 +2397,7 @@ mod tests {
     #[test]
     fn rate_limited_provider_is_exhausted_at_full_capacity() {
         let json = derived_json(vec![sample_provider(
-            "opencode-go",
+            "claude-code",
             UsageStatus::RateLimited,
             vec![
                 sample_window("5h", UsageStatus::Ok, 96.0, 2_000),
@@ -2540,7 +2411,7 @@ mod tests {
         assert_eq!(display["limiting_window"]["label"], "7d");
         assert_eq!(display["limiting_window"]["used_percent"], 95);
         assert_eq!(display["next_reset_at"], 2_000);
-        assert_eq!(json["best_available"]["provider"], "opencode-go");
+        assert_eq!(json["best_available"]["provider"], "claude-code");
         assert_eq!(json["best_available"]["capacity_used_percent"], 100);
     }
 
@@ -2587,7 +2458,7 @@ mod tests {
         let json = derived_json(vec![
             sample_provider("codex", UsageStatus::Ok, vec![]),
             sample_provider(
-                "opencode-go",
+                "claude-code",
                 UsageStatus::Ok,
                 vec![unavailable_window("5h")],
             ),
@@ -2607,7 +2478,7 @@ mod tests {
                 vec![sample_window("5h", UsageStatus::Ok, 80.0, 2_000)],
             ),
             sample_provider(
-                "opencode-go",
+                "gemini",
                 UsageStatus::RateLimited,
                 vec![sample_window("5h", UsageStatus::RateLimited, 100.0, 3_000)],
             ),
@@ -2636,15 +2507,15 @@ mod tests {
         };
         let json = derived_json(vec![
             exhausted("codex"),
-            exhausted("opencode-go"),
-            unavailable(Provider::ClaudeCode, "credentials missing", 1_000),
+            exhausted("claude-code"),
+            unavailable(Provider::Gemini, "credentials missing", 1_000),
         ]);
 
         assert_eq!(json["best_available"]["capacity_used_percent"], 100);
         assert_eq!(json["presentation"]["severity"], "critical");
         assert_eq!(
             json["presentation"]["summary"],
-            "Codex 100% 5h ↻16m · Go 100% 5h ↻16m"
+            "Codex 100% 5h ↻16m · Claude 100% 5h ↻16m"
         );
     }
 
@@ -2660,7 +2531,7 @@ mod tests {
                 ],
             ),
             sample_provider(
-                "opencode-go",
+                "claude-code",
                 UsageStatus::Ok,
                 vec![sample_window("5h", UsageStatus::Ok, 42.0, 3_000)],
             ),
@@ -2724,7 +2595,7 @@ mod tests {
     fn presentation_marks_providers_without_capacity_as_not_visible() {
         let json = derived_json(vec![
             unavailable(Provider::Codex, "credentials missing", 1_000),
-            sample_provider("opencode-go", UsageStatus::Ok, vec![]),
+            sample_provider("claude-code", UsageStatus::Ok, vec![]),
         ]);
         let presentation = &json["presentation"];
 
@@ -2737,7 +2608,7 @@ mod tests {
         assert_eq!(presentation["providers"][0]["visible"], false);
         assert_eq!(
             presentation["providers"][1]["label"],
-            "OpenCode Go no usage data"
+            "Claude Code no usage data"
         );
         assert_eq!(presentation["providers"][1]["visible"], false);
     }
@@ -2918,7 +2789,7 @@ mod tests {
                     error: None,
                     fetched_at: 1_000,
                 },
-                unavailable(Provider::OpencodeGo, "credentials missing", 1_000),
+                unavailable(Provider::ClaudeCode, "credentials missing", 1_000),
             ],
         };
 
@@ -3004,7 +2875,7 @@ mod tests {
                     error: None,
                     fetched_at: 1_000,
                 },
-                unavailable(Provider::OpencodeGo, "credentials missing", 1_000),
+                unavailable(Provider::ClaudeCode, "credentials missing", 1_000),
             ],
         };
 

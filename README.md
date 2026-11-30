@@ -1,6 +1,6 @@
 # llm-usage
 
-Standalone terminal dashboard for subscription quota windows. Supports Codex, OpenCode Go, Claude Code, and Gemini (through CLIProxyAPI) without importing Pi.
+Standalone terminal dashboard for subscription quota windows. Supports Codex, Claude Code, and Gemini (through CLIProxyAPI) without importing Pi.
 
 ```sh
 cargo run -- watch                 # refresh every 30 seconds
@@ -11,7 +11,7 @@ cargo run -- once --provider codex
 cargo run -- watch --interval 60 --no-color
 ```
 
-`watch` is the default command. Press `q` to exit. Use `--provider codex`, `--provider opencode-go`, `--provider claude-code`, or `--provider gemini` repeatedly to filter providers. Gemini is not in the default set; request it explicitly.
+`watch` is the default command. Press `q` to exit. Use `--provider codex`, `--provider claude-code`, or `--provider gemini` repeatedly to filter providers. Gemini is not in the default set; request it explicitly.
 
 ### Status bars and widgets
 
@@ -30,7 +30,7 @@ llm-usage json --source cliproxy --interval 60 --output ~/.cache/llm-usage/usage
 From the PoC worktree, in fish or any other shell:
 
 ```sh
-mise run proxy        # one live snapshot: Codex, OpenCode Go, and Claude Code
+mise run proxy        # one live snapshot: Codex and Claude Code
 mise run proxy watch  # continuous dashboard
 mise run proxy json   # JSON output
 ```
@@ -62,8 +62,7 @@ export LLM_USAGE_CLIPROXY_MANAGEMENT_KEY
 
 cargo run -- json --source cliproxy --provider codex
 cargo run -- once --source cliproxy --provider claude-code
-cargo run -- once --source cliproxy --provider opencode-go
-cargo run -- watch --source cliproxy  # all three providers
+cargo run -- watch --source cliproxy  # Codex and Claude Code
 
 # Remove the key from this shell when finished:
 unset LLM_USAGE_CLIPROXY_MANAGEMENT_KEY
@@ -100,11 +99,11 @@ llm-usage json --source cliproxy \
   --interval 60 --output ~/.cache/llm-usage/work.json
 ```
 
-`--opencode-go-auth-index` selects a Go key the same way. The flags work with
+`--gemini-auth-index` selects an Antigravity credential the same way. The flags work with
 `watch`, `once`, and `json` (including `--interval`), so run one process per
 account to collect each one independently. They require `--source cliproxy`.
 Each flag overrides its environment variable (`LLM_USAGE_CLIPROXY_CODEX_AUTH_INDEX`,
-`LLM_USAGE_CLIPROXY_CLAUDE_AUTH_INDEX`, `LLM_USAGE_CLIPROXY_OPENCODE_GO_AUTH_INDEX`,
+`LLM_USAGE_CLIPROXY_CLAUDE_AUTH_INDEX`, `LLM_USAGE_CLIPROXY_GEMINI_AUTH_INDEX`,
 or their `WORK_` variants). A selected index that is missing, disabled, or for a
 different provider leaves that provider unavailable; another account is never
 used instead. Without the flags or variables, selection is unchanged.
@@ -141,9 +140,6 @@ curl -sS -H "Authorization: Bearer $LLM_USAGE_CLIPROXY_MANAGEMENT_KEY" \
 
 Use the `auth_index` from remote metadata, not the filename or API key. Listed
 disabled accounts and accounts of a different provider are never selected.
-Configured Go API-key groups may be absent from this metadata; the client can
-instead discover their indexes from scoped provider configuration as described
-below.
 For Codex, account IDs are taken from credential metadata/attributes or a JSON
 `id_token`. If the server only provides a JWT string, or you need a specific
 account ID, supply it explicitly:
@@ -174,81 +170,6 @@ pools are ignored. Bucket windows `5h` and `weekly` become the `5h` and `7d`
 windows, each reporting its most-used bucket. Select one of several Antigravity
 accounts with `--gemini-auth-index` or `LLM_USAGE_CLIPROXY_GEMINI_AUTH_INDEX`.
 
-### OpenCode Go through CLIProxyAPI
-
-Use the Go API key already configured **on the proxy server**, in an
-OpenAI-compatible provider (group) with upstream base URL
-`https://opencode.ai/zen/go/v1`. No additional provider or local key is needed
-when that group is already configured. For new setup, use the server's
-configuration or management UI and your approved secret manager; do not copy
-personal credentials into a work profile.
-
-**Important v8.0.23 distinction:** config-synthesized compatible API keys can be
-omitted from `GET /v8/management/credentials` because they have neither a backing
-auth file nor the `runtime_only` attribute. Their absence does **not** mean the
-provider is unconfigured. `POST /v8/management/requests/api-call` can still resolve
-their runtime `auth_index`.
-
-**Automatic discovery is the default; no manual index is needed for a single
-matching enabled key.** If ordinary credential metadata does not expose the Go
-group, the client reads only
-`GET /v8/management/config/api-keys/openai-compatibility`. It matches the configured
-group name (default `opencode-go`), checks that the upstream URL is HTTPS on
-`opencode.ai` at `/zen/go/v1`, and selects its per-key `auth_index`. Unrelated or
-disabled groups/keys are not selected. Missing, malformed, duplicate, or conflicting
-indexes fail closed rather than silently dropping entries to choose another key.
-
-**Security trade-off:** the scoped configuration response includes raw API keys,
-headers, and other fields, potentially for other compatible groups too. Those
-bytes briefly enter client memory. Typed deserialization discards secret fields;
-only the selected group's name, canonical upstream URL, enabled state, and opaque
-index are retained. Raw keys are never logged, persisted, cached, or forwarded.
-Use this only with an approved work-provider configuration. The client does not
-fetch the complete server configuration or auth files, and never uses config
-metadata to override a listed unrelated or disabled credential.
-
-Sanitized discovery metadata is cached **in memory only** for five minutes within
-a running session; no raw configuration response is cached. Failed discovery
-backs off for at least five minutes (or the server's `Retry-After` for HTTP 429).
-Key rotation is picked up on the next metadata refresh, or immediately after
-restarting `watch`. Config-discovery failures leave Go unavailable without
-preventing Codex or Claude from reporting usage.
-
-When compatible-key metadata is exposed by `/credentials`, it is used directly
-without reading configuration. An exact `openai-compatible-opencode-go` provider
-(or `opencode-go`) is recognized; generic `openai-compatibility` metadata requires
-an exact group label. Unrelated compatible groups and OAuth accounts are never
-guessed to be Go credentials.
-
-If your configured Go group uses another name, identify it explicitly:
-
-```sh
-export LLM_USAGE_CLIPROXY_OPENCODE_GO_PROVIDER='company-go'
-```
-
-The group setting also accepts its internal provider key
-(`openai-compatible-company-go`). For multiple matching keys, select one with
-`LLM_USAGE_CLIPROXY_OPENCODE_GO_AUTH_INDEX='<Go auth_index>'`. An explicit hidden
-16-character hexadecimal index is an operator-approved Go reference and avoids
-configuration reads; the client cannot verify its group if metadata is hidden.
-Listed indexes still must pass the normal exact-group and disabled checks. This
-optional override is not needed for normal single-key discovery.
-
-Both settings accept their `WORK_` variants. The Doppler task injects only the two
-connection settings listed above; provide optional selectors/group settings in
-the invoking environment.
-
-The dashboard submits `GET https://opencode.ai/zen/go/v1/usage` through
-`POST /v8/management/requests/api-call`, with `Bearer $TOKEN$`. CLIProxyAPI replaces
-the placeholder with the selected server-held API key. The existing Go parser
-reports the rolling 5h, weekly 7d, and monthly 30d windows with
-`source: "cliproxy"` and plan `Go`.
-
-Missing, disabled, or ambiguous credentials leave Go unavailable with a redacted
-diagnostic; other configured providers continue working. There is **no local
-fallback**, even if `OPENCODE_GO_API_KEY` is set. A Go subscription is required;
-upstream rejection, malformed usage, and rate limits remain unavailable.
-
 ### Behavior and limitations
 
 - **No local fallback:** proxy mode never calls local provider credential
@@ -256,10 +177,10 @@ upstream rejection, malformed usage, and rate limits remain unavailable.
   It neither reads `$PI_CODING_AGENT_DIR/auth.json` nor Claude's local credentials
   or local quota cache. Keep both work-profile variables (`PI_CODING_AGENT_DIR`
   and `CLAUDE_CONFIG_DIR`) set when working in this repository.
-- Codex, OpenCode Go, and Claude use the same upstream quota endpoints and window
+- Codex and Claude use the same upstream quota endpoints and window
   parsers as local mode. Remote output has `source: "cliproxy"`; the existing JSON
   schema, derived quota state, and presentation fields are unchanged.
-- The proxy task selects all three providers. Use `--provider` with manual commands
+- The proxy task selects Codex and Claude Code. Use `--provider` with manual commands
   to restrict the selection; providers without remote credentials remain visible
   as unavailable.
 - This reports actual upstream subscription quotas, **not proxy request/token
@@ -278,12 +199,9 @@ upstream rejection, malformed usage, and rate limits remain unavailable.
   rather than rapid repeated polls.
 - Management-key rejection and upstream credential rejection produce distinct,
   redacted diagnostics; upstream response bodies are never printed.
-- Automated mock-HTTP tests cover all three providers, credential selection,
-  token placeholders, and failure cases. Live Codex, OpenCode Go, and Claude quotas
-  were verified using the Doppler-backed configuration, including automatic Go
-  discovery from the existing server group. Go discovery tests cover the
-  scoped configuration read, secret stripping, metadata caching, key rotation,
-  upstream validation, ambiguity, and optional explicit indexes.
+- Automated mock-HTTP tests cover every provider, credential selection,
+  token placeholders, and failure cases. Live Codex and Claude quotas were
+  verified using the Doppler-backed configuration.
 
 ## Credentials (local mode)
 
@@ -316,14 +234,6 @@ The token is sent as a `Bearer` token to Anthropic's internal OAuth usage endpoi
 
 > [!NOTE]
 > The Claude Code usage endpoint is undocumented and may change or rate-limit aggressively. Successful usage is cached without credentials or response bodies under `$XDG_CACHE_HOME/llm-usage` (or `~/.cache/llm-usage`) and refreshed at most every five minutes. Rate limits pause requests for `Retry-After` or 15 minutes by default. Retryable failures keep cached windows visible with a stale age for at most 60 minutes; authentication failures never use stale data.
-
-### OpenCode Go
-
-```sh
-export OPENCODE_GO_API_KEY='your-opencode-go-api-key'
-```
-
-The API key is sent as a `Bearer` token to `GET https://opencode.ai/zen/go/v1/usage`.
 
 ## Exit status
 
@@ -406,13 +316,13 @@ Provider and window `status` values are:
 UIs do not reimplement quota semantics. They add no new information and never
 change the meaning of a raw field.
 
-`presentation.summary` uses compact provider names (`Codex`, `Go`, `Claude`),
+`presentation.summary` uses compact provider names (`Codex`, `Claude`, `Gemini`),
 while `presentation.providers[*].label` keeps the full provider names shown
 below.
 
 Per-provider `display`:
 
-- `name`: human-readable provider label (`Codex`, `OpenCode Go`, `Claude Code`).
+- `name`: human-readable provider label (`Codex`, `Claude Code`, `Gemini`).
   Unknown provider IDs fall back to the ID itself.
 - `exhausted`: `true` only when provider `status` is `rate_limited`. An
   `unavailable` provider is not exhausted; check `status` for that case.

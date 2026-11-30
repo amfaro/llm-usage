@@ -1,18 +1,16 @@
-//! `CLIProxyAPI` v8 management transport. Go config discovery briefly receives API keys;
-//! unknown secret fields are discarded during deserialization, never stored or forwarded.
+//! `CLIProxyAPI` v8 management transport.
 use std::{collections::HashMap, env, time::Duration};
 
 use chrono::Utc;
 use clap::{Args, builder::NonEmptyStringValueParser};
 use reqwest::{StatusCode, Url, blocking::Client, header::HeaderValue, redirect::Policy};
-use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::{
     CLAUDE_CODE_RATE_LIMIT_COOLDOWN, CLAUDE_CODE_REFRESH_INTERVAL, CLAUDE_CODE_USAGE_URL,
-    CODEX_USAGE_URL, ClaudeCodeCache, ClaudeCodeCooldown, GEMINI_QUOTA_URLS, OPENCODE_GO_USAGE_URL,
-    Provider, ProviderUsage, cached_claude_code_usage, claude_code_retry_after,
-    claude_code_windows, codex_windows, gemini_windows, opencode_api_windows, provider_status,
+    CODEX_USAGE_URL, ClaudeCodeCache, ClaudeCodeCooldown, GEMINI_QUOTA_URLS, Provider,
+    ProviderUsage, cached_claude_code_usage, claude_code_retry_after, claude_code_windows,
+    codex_windows, gemini_windows, provider_status,
 };
 
 const SOURCE: &str = "cliproxy";
@@ -20,44 +18,12 @@ const URL_ENV: &str = "LLM_USAGE_CLIPROXY_URL";
 const KEY_ENV: &str = "LLM_USAGE_CLIPROXY_MANAGEMENT_KEY";
 const CODEX_INDEX_ENV: &str = "LLM_USAGE_CLIPROXY_CODEX_AUTH_INDEX";
 const CLAUDE_INDEX_ENV: &str = "LLM_USAGE_CLIPROXY_CLAUDE_AUTH_INDEX";
-const GO_INDEX_ENV: &str = "LLM_USAGE_CLIPROXY_OPENCODE_GO_AUTH_INDEX";
 const GEMINI_INDEX_ENV: &str = "LLM_USAGE_CLIPROXY_GEMINI_AUTH_INDEX";
-const GO_PROVIDER_ENV: &str = "LLM_USAGE_CLIPROXY_OPENCODE_GO_PROVIDER";
 const ACCOUNT_ENV: &str = "LLM_USAGE_CLIPROXY_CODEX_ACCOUNT_ID";
 const INVALID_RESPONSE: &str = "CLIProxyAPI management response was invalid";
-const GO_CONFIG_PATH: &str = "config/api-keys/openai-compatibility";
-const GO_DISCOVERY_INTERVAL: u64 = 300;
-const GO_BASE_URL: &str = "https://opencode.ai/zen/go/v1";
 // Cloud Code rejects newer models for older clients; keep aligned with
 // CLIProxyAPI's Antigravity hub user agent.
 const ANTIGRAVITY_USER_AGENT: &str = "antigravity/hub/2.23.0 darwin/arm64";
-
-// Deliberately omit api-key, headers, proxy-url, and arbitrary server text. Serde
-// ignores those fields instead of materializing them in a retained Value/string.
-#[derive(Deserialize)]
-struct GoConfigGroup {
-    name: String,
-    #[serde(rename = "base-url")]
-    base_url: String,
-    #[serde(default)]
-    disabled: bool,
-    #[serde(default)]
-    keys: Vec<GoConfigKey>,
-}
-
-#[derive(Deserialize)]
-struct GoConfigKey {
-    #[serde(default, alias = "auth-index", alias = "authIndex")]
-    auth_index: Option<String>,
-    #[serde(default)]
-    disabled: bool,
-}
-
-struct GoDiscovery {
-    refresh_after: u64,
-    // Only sanitized metadata or constant, redacted failure messages survive.
-    result: Result<Vec<Value>, Failure>,
-}
 
 /// Command-line server and credential selection. Each option takes precedence
 /// over its environment variable; a selected index must match a listed credential,
@@ -77,9 +43,6 @@ pub(super) struct Options {
     /// `CLIProxyAPI` `auth_index` of the Claude credential to use.
     #[arg(long = "claude-auth-index", value_name = "INDEX", value_parser = NonEmptyStringValueParser::new())]
     claude: Option<String>,
-    /// `CLIProxyAPI` `auth_index` of the `OpenCode` Go key to use.
-    #[arg(long = "opencode-go-auth-index", value_name = "INDEX", value_parser = NonEmptyStringValueParser::new())]
-    opencode_go: Option<String>,
     /// `CLIProxyAPI` `auth_index` of the Gemini (Antigravity) credential to use.
     #[arg(long = "gemini-auth-index", value_name = "INDEX", value_parser = NonEmptyStringValueParser::new())]
     gemini: Option<String>,
@@ -91,7 +54,6 @@ impl Options {
             || self.key_env.is_some()
             || self.codex.is_some()
             || self.claude.is_some()
-            || self.opencode_go.is_some()
             || self.gemini.is_some()
     }
 }
@@ -102,15 +64,12 @@ pub(super) struct Session {
     authorization: HeaderValue,
     codex_index: Option<String>,
     claude_index: Option<String>,
-    go_index: Option<String>,
     gemini_index: Option<String>,
-    go_provider: String,
     codex_account: Option<String>,
     // Isolated per session/server and remote credential identity, never written to disk.
     claude_cache: HashMap<String, ClaudeCodeCache>,
     last_claude_key: Option<String>,
     discovery_failure: Option<(u64, Failure)>,
-    go_discovery: Option<GoDiscovery>,
 }
 
 #[derive(Clone)]
@@ -208,25 +167,17 @@ impl Session {
             &key,
             options.codex.or_else(|| setting(CODEX_INDEX_ENV)),
             options.claude.or_else(|| setting(CLAUDE_INDEX_ENV)),
-            options.opencode_go.or_else(|| setting(GO_INDEX_ENV)),
             options.gemini.or_else(|| setting(GEMINI_INDEX_ENV)),
-            setting(GO_PROVIDER_ENV),
             setting(ACCOUNT_ENV),
         )
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "one optional selector per provider keeps call sites explicit"
-    )]
     fn new(
         url: &str,
         key: &str,
         codex_index: Option<String>,
         claude_index: Option<String>,
-        go_index: Option<String>,
         gemini_index: Option<String>,
-        go_provider: Option<String>,
         codex_account: Option<String>,
     ) -> Result<Self, &'static str> {
         let mut base = Url::parse(url).map_err(|_| "CLIProxyAPI URL was invalid")?;
@@ -261,14 +212,11 @@ impl Session {
             authorization,
             codex_index,
             claude_index,
-            go_index,
             gemini_index,
-            go_provider: go_provider.unwrap_or_else(|| Provider::OpencodeGo.name().to_owned()),
             codex_account,
             claude_cache: HashMap::new(),
             last_claude_key: None,
             discovery_failure: None,
-            go_discovery: None,
         })
     }
 
@@ -292,7 +240,6 @@ impl Session {
         {
             self.claude_cache.clear();
             self.last_claude_key = None;
-            self.go_discovery = None;
         }
         providers
             .iter()
@@ -308,129 +255,23 @@ impl Session {
                         return unavailable(provider, failure.message, fetched_at);
                     }
                 };
-                if matches!(provider, Provider::OpencodeGo) {
-                    return self.fetch_go(files, fetched_at);
-                }
                 let selector = match provider {
                     Provider::Codex => self.codex_index.as_deref(),
                     Provider::ClaudeCode => self.claude_index.as_deref(),
-                    Provider::OpencodeGo => self.go_index.as_deref(),
                     Provider::Gemini => self.gemini_index.as_deref(),
                 };
-                let (file, index) =
-                    match select_credential(files, provider, selector, &self.go_provider) {
-                        Ok(credential) => credential,
-                        Err(message) => {
-                            if matches!(provider, Provider::ClaudeCode) {
-                                self.last_claude_key = None;
-                            }
-                            return unavailable(provider, message, fetched_at);
+                let (file, index) = match select_credential(files, provider, selector) {
+                    Ok(credential) => credential,
+                    Err(message) => {
+                        if matches!(provider, Provider::ClaudeCode) {
+                            self.last_claude_key = None;
                         }
-                    };
+                        return unavailable(provider, message, fetched_at);
+                    }
+                };
                 self.fetch_provider(provider, file, &index, fetched_at)
             })
             .collect()
-    }
-
-    fn fetch_go(&mut self, files: &[Value], fetched_at: u64) -> ProviderUsage {
-        if let Some(usage) = self.fetch_hidden_go(files, fetched_at) {
-            return usage;
-        }
-        let mut candidates = files.to_vec();
-        // Avoid receiving config secrets when ordinary metadata (or an explicit
-        // index) suffices. Never use config to bypass visible group/disabled checks.
-        if self.go_index.is_none()
-            && !files
-                .iter()
-                .any(|file| matches_go_provider(file, &self.go_provider))
-        {
-            let discovered = match self.go_credentials(fetched_at) {
-                Ok(discovered) => discovered,
-                Err(failure) => {
-                    return unavailable(Provider::OpencodeGo, failure.message, fetched_at);
-                }
-            };
-            for file in discovered {
-                let index = identifier(file.get("auth_index"));
-                if candidates.iter().any(|listed| {
-                    identifier(listed.get("auth_index").or_else(|| listed.get("authIndex")))
-                        == index
-                }) {
-                    return unavailable(
-                        Provider::OpencodeGo,
-                        "CLIProxyAPI Go config auth_index conflicts with visible credential metadata; refusing quota request",
-                        fetched_at,
-                    );
-                }
-                candidates.push(file);
-            }
-        }
-        match select_credential(
-            &candidates,
-            Provider::OpencodeGo,
-            self.go_index.as_deref(),
-            &self.go_provider,
-        ) {
-            Ok((file, index)) => {
-                self.fetch_provider(Provider::OpencodeGo, file, &index, fetched_at)
-            }
-            Err(message) => unavailable(Provider::OpencodeGo, message, fetched_at),
-        }
-    }
-
-    fn go_credentials(&mut self, fetched_at: u64) -> Result<Vec<Value>, Failure> {
-        if let Some(cache) = &self.go_discovery
-            && cache.refresh_after > fetched_at
-        {
-            return cache.result.clone();
-        }
-        let result = self.discover_go_credentials();
-        let delay = result
-            .as_ref()
-            .map_or_else(|failure| failure.delay, |_| GO_DISCOVERY_INTERVAL);
-        self.go_discovery = Some(GoDiscovery {
-            refresh_after: fetched_at.saturating_add(delay),
-            result: result.clone(),
-        });
-        result
-    }
-
-    fn discover_go_credentials(&self) -> Result<Vec<Value>, Failure> {
-        let response = self
-            .client
-            .get(self.base.join(GO_CONFIG_PATH).expect("fixed config path"))
-            .header("Authorization", self.authorization.clone())
-            .send()
-            .map_err(|_| Failure::transient("CLIProxyAPI Go configuration discovery failed"))?;
-        check_management_response(&response)?;
-        // The HTTP body transiently contains raw keys. Only these typed,
-        // non-secret fields survive parsing; never log or cache the body.
-        let groups: Vec<GoConfigGroup> = response
-            .json()
-            .map_err(|_| Failure::transient(INVALID_RESPONSE))?;
-        sanitized_go_credentials(groups, &self.go_provider)
-    }
-
-    // An explicit hidden index remains an operator-approved Go reference and
-    // bypasses config reads. Listed indexes must still pass provider/disabled checks.
-    fn fetch_hidden_go(&mut self, files: &[Value], fetched_at: u64) -> Option<ProviderUsage> {
-        let index = self.go_index.clone()?;
-        if files.iter().any(|file| {
-            identifier(file.get("auth_index").or_else(|| file.get("authIndex")))
-                .is_some_and(|listed| listed == index)
-        }) {
-            return None;
-        }
-        // Stable indexes in v8 are the first eight SHA-256 bytes, hex-encoded.
-        // Do not accept an API key or arbitrary server identifier by mistake.
-        if index.len() != 16 || !index.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-            return Some(unavailable(
-                Provider::OpencodeGo,
-                "Hidden CLIProxyAPI Go credentials require a 16-character hexadecimal auth_index, not an API key",
-                fetched_at,
-            ));
-        }
-        Some(self.fetch_provider(Provider::OpencodeGo, &Value::Null, &index, fetched_at))
     }
 
     fn credentials(&self) -> Result<Vec<Value>, Failure> {
@@ -471,7 +312,6 @@ impl Session {
                 header["anthropic-beta"] = json!("oauth-2025-04-20");
                 CLAUDE_CODE_USAGE_URL
             }
-            Provider::OpencodeGo => OPENCODE_GO_USAGE_URL,
             Provider::Gemini => unreachable!("Gemini uses request_gemini_usage"),
         };
         let response = self
@@ -481,12 +321,6 @@ impl Session {
             .json(&json!({"authIndex": index, "method": "GET", "url": url, "header": header}))
             .send()
             .map_err(|_| Failure::transient("CLIProxyAPI quota request failed"))?;
-        if matches!(provider, Provider::OpencodeGo) && response.status() == StatusCode::BAD_REQUEST
-        {
-            return Err(Failure::transient(
-                "CLIProxyAPI Go quota request was rejected; check the configured Go auth_index and server-held key",
-            ));
-        }
         check_management_response(&response)?;
         let envelope: Value = response
             .json()
@@ -690,7 +524,6 @@ fn usage_from_data(
     let windows = match provider {
         Provider::Codex => codex_windows(data),
         Provider::ClaudeCode => claude_code_windows(data),
-        Provider::OpencodeGo => opencode_api_windows(data),
         Provider::Gemini => gemini_windows(data),
     };
     // The existing parsers may retain an unavailable 5h placeholder even for malformed data.
@@ -715,71 +548,12 @@ fn usage_from_data(
         provider: provider.name(),
         status: provider_status(&windows),
         available: true,
-        plan: if matches!(provider, Provider::OpencodeGo) {
-            Some("Go".to_owned())
-        } else {
-            plan
-        },
+        plan,
         source: Some(SOURCE),
         windows,
         error: None,
         fetched_at,
     })
-}
-
-fn sanitized_go_credentials(
-    groups: Vec<GoConfigGroup>,
-    expected: &str,
-) -> Result<Vec<Value>, Failure> {
-    let expected = expected.trim().to_ascii_lowercase();
-    let expected = expected
-        .strip_prefix("openai-compatible-")
-        .unwrap_or(&expected);
-    let mut credentials = Vec::new();
-    for group in groups {
-        if group.disabled || !group.name.trim().eq_ignore_ascii_case(expected) {
-            continue;
-        }
-        let upstream = Url::parse(group.base_url.trim()).map_err(|_| {
-            Failure::transient("CLIProxyAPI Go provider has an invalid upstream URL")
-        })?;
-        if upstream.scheme() != "https"
-            || upstream.host_str() != Some("opencode.ai")
-            || upstream.port_or_known_default() != Some(443)
-            || upstream.path().trim_end_matches('/') != "/zen/go/v1"
-            || !upstream.username().is_empty()
-            || upstream.password().is_some()
-            || upstream.query().is_some()
-            || upstream.fragment().is_some()
-        {
-            return Err(Failure::transient(
-                "CLIProxyAPI Go provider upstream must be https://opencode.ai/zen/go/v1",
-            ));
-        }
-        for key in group.keys.into_iter().filter(|key| !key.disabled) {
-            let index = key
-                .auth_index
-                .filter(|index| {
-                    index.len() == 16 && index.bytes().all(|byte| byte.is_ascii_hexdigit())
-                })
-                .ok_or_else(|| {
-                    Failure::transient(
-                        "CLIProxyAPI Go configuration lacks a valid per-key auth_index",
-                    )
-                })?;
-            if credentials
-                .iter()
-                .any(|file: &Value| file["auth_index"] == index)
-            {
-                return Err(Failure::transient(
-                    "CLIProxyAPI Go configuration contains duplicate auth_index values; refusing quota request",
-                ));
-            }
-            credentials.push(json!({"provider": format!("openai-compatible-{expected}"),
-                "label": expected, "base_url": GO_BASE_URL, "auth_index": index, "disabled": false}));
-        }
-    }
-    Ok(credentials)
 }
 
 fn identifier(value: Option<&Value>) -> Option<String> {
@@ -790,39 +564,10 @@ fn identifier(value: Option<&Value>) -> Option<String> {
     }
 }
 
-// v8 OpenAI-compatible groups expose their internal provider key and label, not their
-// base URL. Only an exact Go group match is safe: never select a generic compatible
-// key (or an unrelated OAuth account) just because it has the requested auth index.
-// Hidden indexes are handled separately as an explicit operator-approved Go reference.
-fn matches_go_provider(file: &Value, expected: &str) -> bool {
-    let expected = expected.trim().to_ascii_lowercase();
-    let expected = expected
-        .strip_prefix("openai-compatible-")
-        .unwrap_or(&expected);
-    if expected.is_empty() {
-        return false;
-    }
-    [file.get("type"), file.get("provider")]
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .any(|name| {
-            let name = name.trim().to_ascii_lowercase();
-            let group = name.strip_prefix("openai-compatible-").unwrap_or(&name);
-            (group == expected && (name.starts_with("openai-compatible-") || name == "opencode-go"))
-                || (name == "openai-compatibility"
-                    && file
-                        .get("label")
-                        .and_then(Value::as_str)
-                        .is_some_and(|label| label.trim().eq_ignore_ascii_case(expected)))
-        })
-}
-
 fn select_credential<'a>(
     files: &'a [Value],
     provider: Provider,
     selector: Option<&str>,
-    go_provider: &str,
 ) -> Result<(&'a Value, String), &'static str> {
     let candidates = files
         .iter()
@@ -843,9 +588,6 @@ fn select_credential<'a>(
             {
                 return false;
             }
-            if matches!(provider, Provider::OpencodeGo) {
-                return matches_go_provider(file, go_provider);
-            }
             [file.get("type"), file.get("provider")]
                 .into_iter()
                 .flatten()
@@ -859,7 +601,6 @@ fn select_credential<'a>(
                     // Gemini models are reached through the proxy's Antigravity
                     // OAuth credential; Gemini CLI and API-key types differ.
                     Provider::Gemini => name.eq_ignore_ascii_case("antigravity"),
-                    Provider::OpencodeGo => false,
                 })
         })
         .filter_map(|file| {
@@ -868,26 +609,7 @@ fn select_credential<'a>(
         })
         .filter(|(_, index)| selector.is_none_or(|selector| selector == index))
         .collect::<Vec<_>>();
-    if matches!(provider, Provider::OpencodeGo)
-        && candidates.iter().any(|(_, index)| {
-            files
-                .iter()
-                .filter(|file| {
-                    identifier(file.get("auth_index").or_else(|| file.get("authIndex")))
-                        .is_some_and(|listed| listed == *index)
-                })
-                .count()
-                > 1
-        })
-    {
-        return Err(
-            "Conflicting CLIProxyAPI Go credential metadata shares an auth_index; refusing quota request",
-        );
-    }
     match candidates.len() {
-        0 if matches!(provider, Provider::OpencodeGo) => Err(
-            "No matching enabled CLIProxyAPI Go key with an auth_index; check the configured group and LLM_USAGE_CLIPROXY_OPENCODE_GO_PROVIDER",
-        ),
         0 => Err(
             "No matching enabled CLIProxyAPI credential with an auth index; check the provider and account selector",
         ),
@@ -898,9 +620,6 @@ fn select_credential<'a>(
             }
             Provider::ClaudeCode => {
                 "Multiple CLIProxyAPI Claude credentials; pass --claude-auth-index or set LLM_USAGE_CLIPROXY_CLAUDE_AUTH_INDEX"
-            }
-            Provider::OpencodeGo => {
-                "Multiple CLIProxyAPI OpenCode Go credentials; pass --opencode-go-auth-index or set LLM_USAGE_CLIPROXY_OPENCODE_GO_AUTH_INDEX"
             }
             Provider::Gemini => {
                 "Multiple CLIProxyAPI Antigravity credentials; pass --gemini-auth-index or set LLM_USAGE_CLIPROXY_GEMINI_AUTH_INDEX"
@@ -1069,18 +788,9 @@ mod tests {
         }
 
         fn session(&self) -> Session {
-            Session::new(
-                &self.url,
-                "TEST_MANAGEMENT_KEY",
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-            )
-            .ok()
-            .unwrap()
+            Session::new(&self.url, "TEST_MANAGEMENT_KEY", None, None, None, None)
+                .ok()
+                .unwrap()
         }
 
         fn finish(self) -> Vec<Request> {
@@ -1151,29 +861,6 @@ mod tests {
             "seven_day": {"utilization": 11, "resets_at": "2026-10-17T12:00:00Z"}})
     }
 
-    fn go_credential(index: &str) -> Value {
-        json!({"type": "openai-compatible-opencode-go", "provider": "openai-compatible-opencode-go",
-            "label": "opencode-go", "name": "openai-compatibility:opencode-go:runtime",
-            "auth_index": index, "runtime_only": true, "disabled": false,
-            "account_type": "api_key", "account": "TEST_REMOTE_KEY"})
-    }
-
-    fn go_config(index: &str) -> Value {
-        json!({"name": "opencode-go", "base-url": GO_BASE_URL, "disabled": false,
-            "keys": [{"api-key": "TEST_CONFIG_API_KEY", "auth_index": index,
-                "proxy-url": "http://user:TEST_PROXY_SECRET@example.com"}],
-            "headers": {"Authorization": "Bearer TEST_HEADER_SECRET"},
-            "models": [{"name": "TEST_MODEL_SECRET"}]})
-    }
-
-    fn go_data() -> Value {
-        json!({"plan": "TEST_SECRET", "usage": {
-            "rolling": {"status": "ok", "percent": 12, "resetsAt": "2026-10-10T12:00:00Z"},
-            "weekly": {"status": "ok", "percent": 34, "resetsAt": "2026-10-17T12:00:00Z"},
-            "monthly": {"status": "ok", "percent": 56, "resetsAt": "2026-11-01T12:00:00Z"}
-        }})
-    }
-
     fn envelope(body: Value) -> Reply {
         Reply::json(json!({"status_code": 200, "header": {}, "body": body}))
     }
@@ -1183,8 +870,7 @@ mod tests {
         let lookup = |name: &str| match name {
             "WORK_LLM_USAGE_CLIPROXY_URL" => Some(" http://localhost:8318 ".to_owned()),
             "WORK_LLM_USAGE_CLIPROXY_MANAGEMENT_KEY" => Some("TEST_KEY".to_owned()),
-            "WORK_LLM_USAGE_CLIPROXY_OPENCODE_GO_AUTH_INDEX" => Some("0123456789abcdef".to_owned()),
-            "WORK_LLM_USAGE_CLIPROXY_OPENCODE_GO_PROVIDER" => Some("company-go".to_owned()),
+            "WORK_LLM_USAGE_CLIPROXY_CODEX_AUTH_INDEX" => Some("0123456789abcdef".to_owned()),
             _ => None,
         };
         assert_eq!(
@@ -1193,12 +879,8 @@ mod tests {
         );
         assert_eq!(setting_with(KEY_ENV, lookup).as_deref(), Some("TEST_KEY"));
         assert_eq!(
-            setting_with(GO_INDEX_ENV, lookup).as_deref(),
+            setting_with(CODEX_INDEX_ENV, lookup).as_deref(),
             Some("0123456789abcdef")
-        );
-        assert_eq!(
-            setting_with(GO_PROVIDER_ENV, lookup).as_deref(),
-            Some("company-go")
         );
     }
 
@@ -1404,700 +1086,36 @@ mod tests {
             json!({"type": "antigravity", "auth_index": "a", "project_id": "p"}),
             json!({"type": "antigravity", "auth_index": "b", "project_id": "q"}),
         ];
-        assert!(select_credential(&files, Provider::Gemini, None, "opencode-go").is_err());
-        let (file, index) =
-            select_credential(&files, Provider::Gemini, Some("b"), "opencode-go").unwrap();
+        assert!(select_credential(&files, Provider::Gemini, None).is_err());
+        let (file, index) = select_credential(&files, Provider::Gemini, Some("b")).unwrap();
         assert_eq!(index, "b");
         assert_eq!(project_id(file).as_deref(), Some("q"));
-        assert!(select_credential(&files, Provider::Gemini, Some("key"), "opencode-go").is_err());
+        assert!(select_credential(&files, Provider::Gemini, Some("key")).is_err());
     }
 
     #[test]
-    fn remote_go_snapshot_uses_server_key_placeholder_and_existing_json_contract() {
-        for body in [go_data(), json!(go_data().to_string())] {
-            let mock = Mock::start(vec![
-                Reply::json(json!({"files": [go_credential("go-1")]})),
-                envelope(body),
-            ]);
-            let mut source = UsageSource::Cliproxy(Ok(Box::new(mock.session())));
-            let snapshot = fetch_snapshot(&[Provider::OpencodeGo], &mut source);
-            let view = serde_json::to_value(snapshot_view(&snapshot)).unwrap();
-            let usage = &view["providers"][0];
-            assert_eq!(view["schema_version"], 2);
-            assert_eq!(usage["provider"], "opencode-go");
-            assert_eq!(usage["source"], SOURCE);
-            assert_eq!(usage["available"], true);
-            assert_eq!(usage["plan"], "Go");
-            assert_eq!(usage["windows"].as_array().unwrap().len(), 3);
-            for (i, (label, percent, seconds)) in [
-                ("5h", 12.0, 18_000),
-                ("7d", 34.0, 604_800),
-                ("30d", 56.0, 2_592_000),
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                assert_eq!(usage["windows"][i]["label"], label);
-                assert_eq!(usage["windows"][i]["used_percent"], percent);
-                assert_eq!(usage["windows"][i]["window_seconds"], seconds);
-                assert!(usage["windows"][i]["reset_at"].as_u64().is_some());
-            }
-            assert_eq!(view["best_available"]["provider"], "opencode-go");
-            let requests = mock.finish();
-            assert_eq!(requests.len(), 2);
-            assert_eq!(requests[0].path, "/v8/management/credentials");
-            assert_eq!(requests[1].method, "POST");
-            assert_eq!(requests[1].path, "/v8/management/requests/api-call");
-            assert_eq!(requests[1].authorization, "Bearer TEST_MANAGEMENT_KEY");
-            assert_eq!(requests[1].body["authIndex"], "go-1");
-            assert_eq!(requests[1].body["method"], "GET");
-            assert_eq!(requests[1].body["url"], OPENCODE_GO_USAGE_URL);
-            assert_eq!(
-                requests[1].body["header"]["Authorization"],
-                "Bearer $TOKEN$"
-            );
-            assert!(
-                requests[1].body["header"]
-                    .get("ChatGPT-Account-Id")
-                    .is_none()
-            );
-            assert!(requests[1].body["header"].get("anthropic-beta").is_none());
-            for secret in ["TEST_MANAGEMENT_KEY", "TEST_REMOTE_KEY", "TEST_SECRET"] {
-                assert!(!view.to_string().contains(secret));
-                assert!(!requests[1].body.to_string().contains(secret));
-            }
-        }
-    }
-
-    #[test]
-    fn all_three_remote_providers_share_one_credential_discovery() {
+    fn default_remote_providers_share_one_credential_discovery() {
         let mock = Mock::start(vec![
             Reply::json(json!({"files": [
                 {"type": "codex", "auth_index": "codex-1"},
-                go_credential("go-1"),
                 {"type": "claude", "auth_index": "claude-1"}
             ]})),
             envelope(codex_data()),
-            envelope(go_data()),
             envelope(claude_data()),
         ]);
         let mut source = UsageSource::Cliproxy(Ok(Box::new(mock.session())));
         let snapshot = fetch_snapshot(&[], &mut source);
-        assert_eq!(snapshot.providers.len(), 3);
+        assert_eq!(snapshot.providers.len(), 2);
         assert!(
             snapshot
                 .providers
                 .iter()
                 .all(|usage| usage.available && usage.source == Some(SOURCE))
         );
-        let requests = mock.finish();
-        assert_eq!(requests.len(), 4);
-        assert_eq!(requests[1].body["url"], CODEX_USAGE_URL);
-        assert_eq!(requests[2].body["url"], OPENCODE_GO_USAGE_URL);
-        assert_eq!(requests[3].body["url"], CLAUDE_CODE_USAGE_URL);
-    }
-
-    #[test]
-    fn go_selection_requires_exact_group_and_unambiguous_enabled_key() {
-        let files = vec![
-            go_credential("go-a"),
-            go_credential("go-b"),
-            json!({"type": "codex", "auth_index": "codex", "label": "opencode-go"}),
-            json!({"type": "openai-compatible-openrouter", "auth_index": "other"}),
-            json!({"type": "openai-compatibility", "auth_index": "generic"}),
-            json!({"type": "openai-compatible-opencode-zen", "auth_index": "zen"}),
-            json!({"type": "openai-compatible-opencode-go", "auth_index": "disabled", "disabled": true}),
-            json!({"type": "openai-compatible-opencode-go", "auth_index": "status-disabled", "status": "disabled"}),
-            json!({"type": "openai-compatible-opencode-go"}),
-        ];
-        assert!(
-            select_credential(&files, Provider::OpencodeGo, None, "opencode-go")
-                .err()
-                .unwrap()
-                .contains(GO_INDEX_ENV)
-        );
-        assert_eq!(
-            select_credential(&files, Provider::OpencodeGo, Some("go-b"), "opencode-go")
-                .unwrap()
-                .1,
-            "go-b"
-        );
-        for index in [
-            "codex",
-            "other",
-            "generic",
-            "zen",
-            "disabled",
-            "status-disabled",
-            "missing",
-        ] {
-            assert!(
-                select_credential(&files, Provider::OpencodeGo, Some(index), "opencode-go")
-                    .is_err()
-            );
-        }
-        // Even an explicit group override cannot authorize a known OAuth provider.
-        assert!(select_credential(&files, Provider::OpencodeGo, Some("codex"), "codex").is_err());
-        for disabled in [json!(true), json!(1), json!(" TRUE "), json!("1")] {
-            let mut file = go_credential("go-a");
-            file["disabled"] = disabled;
-            assert!(
-                select_credential(&[file], Provider::OpencodeGo, Some("go-a"), "opencode-go")
-                    .is_err()
-            );
-        }
-        for file in [
-            go_credential("go-a"),
-            json!({"provider": " OPENCODE-GO ", "authIndex": "go-a"}),
-            json!({"type": "openai-compatibility", "label": "OpenCode-Go", "auth_index": "go-a"}),
-        ] {
-            assert_eq!(
-                select_credential(&[file], Provider::OpencodeGo, None, "opencode-go")
-                    .unwrap()
-                    .1,
-                "go-a"
-            );
-        }
-    }
-
-    #[test]
-    fn go_custom_group_and_index_are_explicitly_selected() {
-        let mock = Mock::start(vec![
-            Reply::json(json!({"files": [
-                {"type": "openai-compatible-company-go", "label": "company-go", "auth_index": "a"},
-                {"type": "openai-compatible-company-go", "label": "company-go", "auth_index": "b"},
-                go_credential("default")
-            ]})),
-            envelope(go_data()),
-        ]);
-        let mut session = Session::new(
-            &mock.url,
-            "TEST_MANAGEMENT_KEY",
-            None,
-            None,
-            Some("b".to_owned()),
-            None,
-            Some("company-go".to_owned()),
-            None,
-        )
-        .ok()
-        .unwrap();
-        assert!(session.fetch(&[Provider::OpencodeGo], 1000)[0].available);
-        let requests = mock.finish();
-        assert_eq!(requests[1].body["authIndex"], "b");
-        assert_eq!(requests[1].body["url"], OPENCODE_GO_USAGE_URL);
-        let file = json!({"provider": "openai-compatible-company-go", "auth_index": "b"});
-        assert!(
-            select_credential(
-                &[file],
-                Provider::OpencodeGo,
-                None,
-                "openai-compatible-company-go"
-            )
-            .is_ok()
-        );
-    }
-
-    #[test]
-    fn missing_ambiguous_and_unrelated_go_keys_never_trigger_upstream_requests() {
-        for files in [
-            json!([]),
-            json!([go_credential("a"), go_credential("b")]),
-            json!([{"type": "openai-compatible-openrouter", "auth_index": "other"}]),
-        ] {
-            let needs_config = !files
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|file| matches_go_provider(file, "opencode-go"));
-            let mut replies = vec![Reply::json(json!({"files": files}))];
-            if needs_config {
-                replies.push(Reply::json(json!([])));
-            }
-            let mock = Mock::start(replies);
-            let mut session = mock.session();
-            let usage = session.fetch(&[Provider::OpencodeGo], 1000);
-            assert!(!usage[0].available);
-            assert_eq!(usage[0].source, Some(SOURCE));
-            assert_eq!(mock.finish().len(), if needs_config { 2 } else { 1 });
-        }
-    }
-
-    #[test]
-    fn explicit_hidden_go_index_uses_existing_server_key_without_reading_config() {
-        let mock = Mock::start(vec![
-            Reply::json(json!({"files": [
-                {"type": "codex", "auth_index": "codex-1"},
-                {"type": "claude", "auth_index": "claude-1"}
-            ]})),
-            envelope(codex_data()),
-            envelope(go_data()),
-            envelope(claude_data()),
-        ]);
-        let mut session = mock.session();
-        session.go_index = Some("0123456789abcdef".to_owned());
-        let mut source = UsageSource::Cliproxy(Ok(Box::new(session)));
-        let snapshot = fetch_snapshot(&[], &mut source);
-        assert!(snapshot.providers.iter().all(|usage| usage.available));
-        assert_eq!(snapshot.providers[1].plan.as_deref(), Some("Go"));
-        assert_eq!(snapshot.providers[1].source, Some(SOURCE));
-        let requests = mock.finish();
-        assert_eq!(requests.len(), 4);
-        assert_eq!(requests[2].body["authIndex"], "0123456789abcdef");
-        assert_eq!(requests[2].body["url"], OPENCODE_GO_USAGE_URL);
-        assert_eq!(
-            requests[2].body["header"]["Authorization"],
-            "Bearer $TOKEN$"
-        );
-        assert!(
-            requests
-                .iter()
-                .all(|request| !request.path.contains("config"))
-        );
-        assert!(
-            !serde_json::to_string(&snapshot_view(&snapshot))
-                .unwrap()
-                .contains("TEST_SECRET")
-        );
-    }
-
-    #[test]
-    fn explicit_go_index_never_bypasses_visible_provider_or_disabled_checks() {
-        for file in [
-            json!({"type": "codex", "auth_index": "0123456789abcdef"}),
-            json!({"type": "claude", "auth_index": "0123456789abcdef"}),
-            json!({"type": "openai-compatible-openrouter", "auth_index": "0123456789abcdef"}),
-            json!({"type": "openai-compatible-opencode-go", "auth_index": "0123456789abcdef", "disabled": true}),
-            json!({"type": "openai-compatible-opencode-go", "auth_index": "0123456789abcdef", "status": "disabled"}),
-        ] {
-            let mock = Mock::start(vec![Reply::json(json!({"files": [file]}))]);
-            let mut session = mock.session();
-            session.go_index = Some("0123456789abcdef".to_owned());
-            assert!(!session.fetch(&[Provider::OpencodeGo], 1000)[0].available);
-            assert_eq!(mock.finish().len(), 1);
-        }
-    }
-
-    #[test]
-    fn malformed_hidden_indexes_are_rejected_without_echo_or_upstream_request() {
-        for index in [
-            "TEST_SECRET",
-            "not-a-runtime-id",
-            "0123456789abcdeg",
-            "",
-            "0123456789abcdef0",
-        ] {
-            let mock = Mock::start(vec![Reply::json(json!({"files": []}))]);
-            let mut session = mock.session();
-            session.go_index = Some(index.to_owned());
-            let usage = session.fetch(&[Provider::OpencodeGo], 1000);
-            assert!(!usage[0].available);
-            assert!(
-                usage[0]
-                    .error
-                    .as_deref()
-                    .unwrap()
-                    .contains("hexadecimal auth_index")
-            );
-            assert!(
-                !serde_json::to_string(&usage)
-                    .unwrap()
-                    .contains("TEST_SECRET")
-            );
-            assert_eq!(mock.finish().len(), 1);
-        }
-    }
-
-    #[test]
-    fn hidden_go_index_does_not_bypass_failed_discovery_or_echo_rejected_server_body() {
-        for response in [Reply::error(401), Reply::error(500)] {
-            let mock = Mock::start(vec![response]);
-            let mut session = mock.session();
-            session.go_index = Some("0123456789abcdef".to_owned());
-            assert!(!session.fetch(&[Provider::OpencodeGo], 1000)[0].available);
-            assert_eq!(mock.finish().len(), 1);
-        }
-        let mock = Mock::start(vec![Reply::json(json!({"files": []})), Reply::error(400)]);
-        let mut session = mock.session();
-        session.go_index = Some("0123456789abcdef".to_owned());
-        let usage = session.fetch(&[Provider::OpencodeGo], 1000);
-        assert!(!usage[0].available);
-        assert!(
-            usage[0]
-                .error
-                .as_deref()
-                .unwrap()
-                .contains("configured Go auth_index")
-        );
-        assert!(
-            !serde_json::to_string(&usage)
-                .unwrap()
-                .contains("TEST_SECRET")
-        );
-        assert_eq!(mock.finish().len(), 2);
-    }
-
-    #[test]
-    fn automatic_go_discovery_reads_scoped_config_and_retains_only_safe_metadata() {
-        let mock = Mock::start(vec![
-            Reply::json(json!({"files": []})),
-            Reply::json(json!([go_config("0123456789abcdef")])),
-            envelope(go_data()),
-        ]);
-        let mut session = mock.session();
-        let usage = session.fetch(&[Provider::OpencodeGo], 1000);
-        assert!(usage[0].available);
-        assert_eq!(usage[0].plan.as_deref(), Some("Go"));
-        assert_eq!(usage[0].windows.len(), 3);
-        let metadata = session
-            .go_discovery
-            .as_ref()
-            .unwrap()
-            .result
-            .as_ref()
-            .ok()
-            .unwrap();
-        assert_eq!(metadata.len(), 1);
-        assert_eq!(metadata[0]["auth_index"], "0123456789abcdef");
-        assert_eq!(metadata[0]["base_url"], GO_BASE_URL);
-        assert!(metadata[0].get("keys").is_none());
-        assert!(metadata[0].get("api-key").is_none());
-        let cached = serde_json::to_string(metadata).unwrap();
-        let output = serde_json::to_string(&usage).unwrap();
         let requests = mock.finish();
         assert_eq!(requests.len(), 3);
-        assert_eq!(requests[1].method, "GET");
-        assert_eq!(
-            requests[1].path,
-            "/v8/management/config/api-keys/openai-compatibility"
-        );
-        assert_eq!(requests[1].authorization, "Bearer TEST_MANAGEMENT_KEY");
-        assert_eq!(requests[2].body["authIndex"], "0123456789abcdef");
-        assert_eq!(requests[2].body["url"], OPENCODE_GO_USAGE_URL);
-        assert_eq!(
-            requests[2].body["header"]["Authorization"],
-            "Bearer $TOKEN$"
-        );
-        for secret in [
-            "TEST_CONFIG_API_KEY",
-            "TEST_PROXY_SECRET",
-            "TEST_HEADER_SECRET",
-            "TEST_MODEL_SECRET",
-        ] {
-            assert!(!cached.contains(secret));
-            assert!(!output.contains(secret));
-            assert!(
-                requests
-                    .iter()
-                    .all(|request| !request.body.to_string().contains(secret))
-            );
-        }
-    }
-
-    #[test]
-    fn automatic_hidden_go_discovery_keeps_other_providers_working() {
-        let mock = Mock::start(vec![
-            Reply::json(json!({"files": [
-                {"type": "codex", "auth_index": "codex-1"},
-                {"type": "claude", "auth_index": "claude-1"}
-            ]})),
-            envelope(codex_data()),
-            Reply::json(json!([go_config("0123456789abcdef")])),
-            envelope(go_data()),
-            envelope(claude_data()),
-        ]);
-        let mut source = UsageSource::Cliproxy(Ok(Box::new(mock.session())));
-        let snapshot = fetch_snapshot(&[], &mut source);
-        assert_eq!(snapshot.providers.len(), 3);
-        assert!(
-            snapshot
-                .providers
-                .iter()
-                .all(|usage| usage.available && usage.source == Some(SOURCE))
-        );
-        assert_eq!(mock.finish().len(), 5);
-    }
-
-    #[test]
-    fn automatic_go_metadata_is_cached_without_keys_and_refreshes_for_rotation() {
-        let mock = Mock::start(vec![
-            Reply::json(json!({"files": []})),
-            Reply::json(json!([go_config("0123456789abcdef")])),
-            envelope(go_data()),
-            Reply::json(json!({"files": []})),
-            envelope(go_data()),
-            Reply::json(json!({"files": []})),
-            Reply::json(json!([go_config("fedcba9876543210")])),
-            envelope(go_data()),
-        ]);
-        let mut session = mock.session();
-        for fetched_at in [1000, 1030, 1300] {
-            assert!(session.fetch(&[Provider::OpencodeGo], fetched_at)[0].available);
-        }
-        let requests = mock.finish();
-        assert_eq!(requests.len(), 8);
-        assert_eq!(requests[2].body["authIndex"], "0123456789abcdef");
-        assert_eq!(requests[4].body["authIndex"], "0123456789abcdef");
-        assert_eq!(requests[7].body["authIndex"], "fedcba9876543210");
-        assert_eq!(
-            requests
-                .iter()
-                .filter(|request| request.path.contains("config/"))
-                .count(),
-            2
-        );
-    }
-
-    #[test]
-    fn scoped_go_config_requires_exact_enabled_group_safe_url_and_valid_indexes() {
-        let other = json!({"name": "openrouter", "base-url": "https://openrouter.ai/api/v1",
-            "keys": [{"api-key": "TEST_SECRET", "auth_index": "1111111111111111"}]});
-        let mut disabled = go_config("2222222222222222");
-        disabled["disabled"] = json!(true);
-        let groups: Vec<GoConfigGroup> =
-            serde_json::from_value(json!([other, disabled, go_config("0123456789abcdef")]))
-                .unwrap();
-        let metadata = sanitized_go_credentials(groups, "opencode-go")
-            .ok()
-            .unwrap();
-        assert_eq!(metadata.len(), 1);
-        assert_eq!(metadata[0]["auth_index"], "0123456789abcdef");
-        for url in [
-            "http://opencode.ai/zen/go/v1",
-            "https://opencode.ai.evil.test/zen/go/v1",
-            "https://opencode.ai/zen/v1",
-            "https://opencode.ai:8443/zen/go/v1",
-            "https://user:TEST_SECRET@opencode.ai/zen/go/v1",
-            "https://opencode.ai/zen/go/v1?key=TEST_SECRET",
-            "https://opencode.ai/zen/go/v1#TEST_SECRET",
-        ] {
-            let mut group = go_config("0123456789abcdef");
-            group["base-url"] = json!(url);
-            let groups = serde_json::from_value(json!([group])).unwrap();
-            let failure = sanitized_go_credentials(groups, "opencode-go")
-                .err()
-                .unwrap();
-            assert!(!failure.message.contains("TEST_SECRET"));
-        }
-        for index in [
-            json!(null),
-            json!(""),
-            json!("TEST_SECRET"),
-            json!("0123456789abcdeg"),
-        ] {
-            let mut group = go_config("0123456789abcdef");
-            group["keys"][0]["auth_index"] = index;
-            let groups = serde_json::from_value(json!([group])).unwrap();
-            assert!(sanitized_go_credentials(groups, "opencode-go").is_err());
-        }
-        let mut disabled_key = go_config("0123456789abcdef");
-        disabled_key["keys"][0]["disabled"] = json!(true);
-        let groups = serde_json::from_value(json!([disabled_key])).unwrap();
-        assert!(
-            sanitized_go_credentials(groups, "opencode-go")
-                .ok()
-                .unwrap()
-                .is_empty()
-        );
-    }
-
-    #[test]
-    fn automatic_go_config_supports_custom_group_and_rejects_ambiguity() {
-        let mut custom = go_config("0123456789abcdef");
-        custom["name"] = json!("Company-Go");
-        custom["base-url"] = json!(format!("{GO_BASE_URL}/"));
-        let mock = Mock::start(vec![
-            Reply::json(json!({"files": []})),
-            Reply::json(json!([custom])),
-            envelope(go_data()),
-        ]);
-        let mut session = mock.session();
-        session.go_provider = "openai-compatible-company-go".to_owned();
-        assert!(session.fetch(&[Provider::OpencodeGo], 1000)[0].available);
-        assert_eq!(mock.finish().len(), 3);
-        let mock = Mock::start(vec![
-            Reply::json(json!({"files": []})),
-            Reply::json(json!([
-                go_config("0123456789abcdef"),
-                go_config("fedcba9876543210")
-            ])),
-        ]);
-        let usage = mock.session().fetch(&[Provider::OpencodeGo], 1000);
-        assert!(!usage[0].available);
-        assert!(usage[0].error.as_deref().unwrap().contains(GO_INDEX_ENV));
-        assert_eq!(mock.finish().len(), 2);
-    }
-
-    #[test]
-    fn config_discovery_never_overrides_visible_unrelated_or_disabled_indexes() {
-        for file in [
-            json!({"type": "codex", "auth_index": "0123456789abcdef"}),
-            json!({"type": "openai-compatible-openrouter", "auth_index": "0123456789abcdef", "disabled": true}),
-        ] {
-            let mock = Mock::start(vec![
-                Reply::json(json!({"files": [file]})),
-                Reply::json(json!([go_config("0123456789abcdef")])),
-            ]);
-            let usage = mock.session().fetch(&[Provider::OpencodeGo], 1000);
-            assert!(!usage[0].available);
-            assert_eq!(mock.finish().len(), 2);
-        }
-        let mock = Mock::start(vec![Reply::json(json!({"files": [
-            {"type": "openai-compatible-opencode-go", "auth_index": "0123456789abcdef", "disabled": true}
-        ]}))]);
-        assert!(!mock.session().fetch(&[Provider::OpencodeGo], 1000)[0].available);
-        assert_eq!(mock.finish().len(), 1);
-    }
-
-    #[test]
-    fn go_config_failures_are_redacted_cached_and_do_not_break_codex() {
-        for response in [
-            Reply::error(401),
-            Reply::error(403),
-            Reply::error(404),
-            Reply::error(500),
-            Reply::json(json!({"raw": "TEST_SECRET"})),
-            Reply::json(
-                json!([{"name": "opencode-go", "base-url": GO_BASE_URL, "keys": "TEST_SECRET"}]),
-            ),
-        ] {
-            let mock = Mock::start(vec![
-                credentials("codex", "codex-1"),
-                envelope(codex_data()),
-                response,
-                credentials("codex", "codex-1"),
-                envelope(codex_data()),
-            ]);
-            let mut session = mock.session();
-            for fetched_at in [1000, 1030] {
-                let usage = session.fetch(&[Provider::Codex, Provider::OpencodeGo], fetched_at);
-                assert!(usage[0].available);
-                assert!(!usage[1].available);
-                assert!(
-                    !serde_json::to_string(&usage)
-                        .unwrap()
-                        .contains("TEST_SECRET")
-                );
-            }
-            assert_eq!(mock.finish().len(), 5);
-        }
-    }
-
-    #[test]
-    fn duplicate_config_indexes_fail_closed_and_no_go_selection_avoids_config_reads() {
-        let mock = Mock::start(vec![
-            Reply::json(json!({"files": []})),
-            Reply::json(json!([
-                go_config("0123456789abcdef"),
-                go_config("0123456789abcdef")
-            ])),
-        ]);
-        let usage = mock.session().fetch(&[Provider::OpencodeGo], 1000);
-        assert!(!usage[0].available);
-        assert!(
-            usage[0]
-                .error
-                .as_deref()
-                .unwrap()
-                .contains("duplicate auth_index")
-        );
-        assert_eq!(mock.finish().len(), 2);
-        let mock = Mock::start(vec![
-            credentials("codex", "codex-1"),
-            envelope(codex_data()),
-        ]);
-        let mut session = mock.session();
-        assert!(session.fetch(&[Provider::Codex], 1000)[0].available);
-        assert!(session.go_discovery.is_none());
-        assert_eq!(mock.finish().len(), 2);
-    }
-
-    #[test]
-    fn visible_go_index_collisions_fail_closed_even_with_explicit_selection() {
-        for foreign in [
-            json!({"type": "codex", "auth_index": "0123456789abcdef"}),
-            json!({"type": "openai-compatible-opencode-go", "auth_index": "0123456789abcdef", "disabled": true}),
-        ] {
-            for selector in [None, Some("0123456789abcdef".to_owned())] {
-                let mock = Mock::start(vec![Reply::json(json!({"files": [
-                    go_credential("0123456789abcdef"), foreign
-                ]}))]);
-                let mut session = mock.session();
-                session.go_index = selector;
-                let usage = session.fetch(&[Provider::OpencodeGo], 1000);
-                assert!(!usage[0].available);
-                assert!(
-                    usage[0]
-                        .error
-                        .as_deref()
-                        .unwrap()
-                        .contains("shares an auth_index")
-                );
-                assert_eq!(mock.finish().len(), 1);
-            }
-        }
-    }
-
-    #[test]
-    fn config_index_collision_does_not_silently_make_ambiguous_keys_unambiguous() {
-        let mock = Mock::start(vec![
-            Reply::json(json!({"files": [{"type": "codex", "auth_index": "0123456789abcdef"}]})),
-            Reply::json(json!([
-                go_config("0123456789abcdef"),
-                go_config("fedcba9876543210")
-            ])),
-        ]);
-        let usage = mock.session().fetch(&[Provider::OpencodeGo], 1000);
-        assert!(!usage[0].available);
-        assert!(
-            usage[0]
-                .error
-                .as_deref()
-                .unwrap()
-                .contains("conflicts with visible")
-        );
-        assert_eq!(mock.finish().len(), 2);
-    }
-
-    #[test]
-    fn go_upstream_errors_and_invalid_usage_are_unavailable_and_redacted() {
-        for response in [
-            Reply::error(400),
-            Reply::json(json!({"status_code": 401, "body": "TEST_SECRET"})),
-            Reply::json(json!({"status_code": 403, "body": "TEST_SECRET"})),
-            Reply::json(
-                json!({"status_code": 429, "header": {"Retry-After": "60"}, "body": "TEST_SECRET"}),
-            ),
-            Reply::json(json!({"status_code": 500, "body": "TEST_SECRET"})),
-            envelope(json!({"usage": "TEST_SECRET"})),
-            envelope(json!({"usage": {"rolling": {"percent": 10, "resetsAt": "TEST_SECRET"}}})),
-        ] {
-            let mock = Mock::start(vec![
-                Reply::json(json!({"files": [go_credential("go-1")]})),
-                response,
-            ]);
-            let usage = mock.session().fetch(&[Provider::OpencodeGo], 1000);
-            assert!(!usage[0].available);
-            assert_eq!(usage[0].source, Some(SOURCE));
-            let output = serde_json::to_string(&usage).unwrap();
-            for secret in ["TEST_SECRET", "TEST_REMOTE_KEY", "TEST_MANAGEMENT_KEY"] {
-                assert!(!output.contains(secret));
-            }
-            assert_eq!(mock.finish().len(), 2);
-        }
-    }
-
-    #[test]
-    fn go_rate_limited_windows_reuse_existing_provider_status() {
-        let mut data = go_data();
-        data["usage"]["rolling"]["status"] = json!("rate-limited");
-        let usage = usage_from_data(Provider::OpencodeGo, &data, 1000)
-            .ok()
-            .unwrap();
-        assert!(usage.available);
-        assert_eq!(usage.status, UsageStatus::RateLimited);
-        assert_eq!(usage.windows[0].limit_reached, Some(true));
-        assert_eq!(usage.windows[0].used_percent, Some(12.0));
+        assert_eq!(requests[1].body["url"], CODEX_USAGE_URL);
+        assert_eq!(requests[2].body["url"], CLAUDE_CODE_USAGE_URL);
     }
 
     #[test]
@@ -2138,24 +1156,22 @@ mod tests {
             json!({"type": "codex"}),
         ];
         assert!(
-            select_credential(&files, Provider::Codex, None, "opencode-go")
+            select_credential(&files, Provider::Codex, None)
                 .err()
                 .unwrap()
                 .contains(CODEX_INDEX_ENV)
         );
         assert_eq!(
-            select_credential(&files, Provider::Codex, Some("2"), "opencode-go")
+            select_credential(&files, Provider::Codex, Some("2"))
                 .unwrap()
                 .1,
             "2"
         );
-        assert!(
-            select_credential(&files, Provider::Codex, Some("disabled"), "opencode-go").is_err()
-        );
-        assert!(select_credential(&files, Provider::Codex, Some("c"), "opencode-go").is_err());
-        assert!(select_credential(&[], Provider::Codex, None, "opencode-go").is_err());
+        assert!(select_credential(&files, Provider::Codex, Some("disabled")).is_err());
+        assert!(select_credential(&files, Provider::Codex, Some("c")).is_err());
+        assert!(select_credential(&[], Provider::Codex, None).is_err());
         assert_eq!(
-            select_credential(&files, Provider::ClaudeCode, None, "opencode-go")
+            select_credential(&files, Provider::ClaudeCode, None)
                 .unwrap()
                 .1,
             "c"
@@ -2166,7 +1182,7 @@ mod tests {
     fn disabled_metadata_variants_are_never_selected() {
         for disabled in [json!(true), json!(1), json!(" TRUE "), json!("1")] {
             let files = vec![json!({"type": "codex", "auth_index": "a", "disabled": disabled})];
-            assert!(select_credential(&files, Provider::Codex, Some("a"), "opencode-go").is_err());
+            assert!(select_credential(&files, Provider::Codex, Some("a")).is_err());
         }
     }
 
@@ -2191,8 +1207,6 @@ mod tests {
             &format!("{}/v8/management/", mock.url),
             "TEST_MANAGEMENT_KEY",
             Some("b".to_owned()),
-            None,
-            None,
             None,
             None,
             Some("override-account".to_owned()),
@@ -2231,7 +1245,7 @@ mod tests {
             "http://example.com/#TEST_SECRET",
             "http://example.com/management.html",
         ] {
-            let message = Session::new(url, "TEST_KEY", None, None, None, None, None, None)
+            let message = Session::new(url, "TEST_KEY", None, None, None, None)
                 .err()
                 .unwrap();
             assert!(!message.contains("TEST_SECRET"));
@@ -2243,30 +1257,16 @@ mod tests {
                 None,
                 None,
                 None,
-                None,
-                None,
                 None
             )
             .is_err()
         );
-        assert!(
-            Session::new(
-                "http://localhost:8318",
-                "",
-                None,
-                None,
-                None,
-                None,
-                None,
-                None
-            )
-            .is_err()
-        );
+        assert!(Session::new("http://localhost:8318", "", None, None, None, None).is_err());
         for url in [
             "http://localhost:8318",
             "https://localhost:8318/v8/management",
         ] {
-            let session = Session::new(url, "TEST_KEY", None, None, None, None, None, None)
+            let session = Session::new(url, "TEST_KEY", None, None, None, None)
                 .ok()
                 .unwrap();
             assert_eq!(session.base.path(), "/v8/management/");
@@ -2312,7 +1312,7 @@ mod tests {
             let failure = parse_envelope(&envelope).err().unwrap();
             assert_eq!(failure.message, INVALID_RESPONSE);
         }
-        for provider in [Provider::Codex, Provider::ClaudeCode, Provider::OpencodeGo] {
+        for provider in [Provider::Codex, Provider::ClaudeCode] {
             assert!(usage_from_data(provider, &json!({}), 1000).is_err());
         }
         let mock = Mock::start(vec![Reply::json(json!({"files": "TEST_SECRET"}))]);
@@ -2434,23 +1434,20 @@ mod tests {
     }
 
     #[test]
-    fn proxy_errors_and_missing_go_never_fall_back_to_local_credentials() {
+    fn proxy_errors_and_missing_credentials_never_fall_back_to_local_credentials() {
         // Exercise the same dispatch as watch/once/json. No local transport is constructed.
         let mut source = UsageSource::Cliproxy(Err("CLIProxyAPI configuration missing"));
         let snapshot = fetch_snapshot(&[], &mut source);
-        assert_eq!(snapshot.providers.len(), 3);
+        assert_eq!(snapshot.providers.len(), 2);
         assert!(
             snapshot
                 .providers
                 .iter()
                 .all(|usage| !usage.available && usage.source == Some(SOURCE))
         );
-        let mock = Mock::start(vec![
-            Reply::json(json!({"files": []})),
-            Reply::json(json!([])),
-        ]);
+        let mock = Mock::start(vec![Reply::json(json!({"files": []}))]);
         let mut source = UsageSource::Cliproxy(Ok(Box::new(mock.session())));
-        let snapshot = fetch_snapshot(&[Provider::OpencodeGo], &mut source);
+        let snapshot = fetch_snapshot(&[Provider::Codex], &mut source);
         assert!(!snapshot.providers[0].available);
         assert_eq!(snapshot.providers[0].source, Some(SOURCE));
         assert!(
@@ -2460,7 +1457,7 @@ mod tests {
                 .unwrap()
                 .contains("No matching enabled")
         );
-        assert_eq!(mock.finish().len(), 2);
+        assert_eq!(mock.finish().len(), 1);
     }
 
     #[test]
